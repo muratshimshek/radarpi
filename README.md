@@ -82,14 +82,47 @@ Open the web interface from another device on the same network:
 http://PI_ADDRESS:5001
 ```
 
-Use the web interface to position the START and FINISH gates, set the physical
-distance between them, select the travel direction, and configure the speed
-limit.
+The browser only needs a local network connection to the Pi. You can use a
+shared LAN or a Wi-Fi access point configured separately on the Pi. Use the
+Pi's address on that network in place of `PI_ADDRESS`.
 
-Select a mode, adjust the gates, and click **Save** to store the settings for
-that mode. Use **Rename Mode** to give the selected mode a descriptive name.
-Mode settings persist across restarts. The live passage counters reset when the
-service restarts and count valid measurements before vehicle validation.
+## Calibrate and save a measurement mode
+
+1. Secure the camera so it cannot move during measurements. Aim it at the lane
+   so both measurement points are visible in the live view.
+2. Select **Mode 1**, **Mode 2**, or **Mode 3**, then open **Menu**. Use
+   **Rename Mode** to give the selected mode a descriptive name.
+3. Choose **Edit Yellow Line** and drag its handles to the start point. Use
+   **Edit Red Line** to place the finish gate. Vehicles in the measurement
+   direction should cross yellow first and red second.
+4. Choose **Set Distance**. Enter the distance in meters between the points
+   where the two gate centerlines cross the vehicle's path. Measure this
+   distance on the ground along that path.
+5. Choose **Set Speed Limit** and enter the limit in km/h.
+6. Click **Save**, check the mode name in the confirmation prompt, and confirm.
+   Each mode stores its own gate positions, distance, and speed limit across
+   restarts. Select another mode to load its saved settings.
+7. Run a few controlled passes to check the readings. Recalibrate after moving
+   or repositioning the camera.
+
+## Read measurements and download photos
+
+RadarPi computes speed as `distance in meters / travel time in seconds × 3.6`.
+The speed limit determines which measurements trigger a violation capture.
+The measurement panel sits below **Latest Violation** and **All Violations**,
+leaving the camera view clear.
+
+**Measured passages**, **Over-limit passages**, and **Over-limit rate** summarize
+valid measurements since startup. Test-mode passes are excluded. The counters
+reset when RadarPi restarts and are calculated before vehicle validation, so
+an over-limit reading may have no corresponding photo in the list.
+
+- Open **Latest Violation** for the most recent available capture, or
+  **All Violations** to browse the list.
+- Open a capture and choose **Download Photo** to save that image.
+- Choose **Download All Violation Photos (ZIP)** on the list page to download
+  the photos in the main violation directory. Rejected images stay outside
+  the archive. Both downloads work over the local network.
 
 ## Run as a service
 
