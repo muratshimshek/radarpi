@@ -18,6 +18,8 @@ sent to OCR.
 - Configurable gate distance and speed limit
 - Raspberry Pi Camera Module support through Picamera2
 - Browser-based live view and calibration
+- Three named calibration modes with independent gate positions, distance, and speed limit
+- Single-photo and ZIP downloads from the local web interface
 - Offline YOLOX vehicle validation
 - Vehicle-region plate OCR
 - Turkish standard plate and six-digit numeric plate validation
@@ -83,6 +85,11 @@ http://PI_ADDRESS:5001
 Use the web interface to position the START and FINISH gates, set the physical
 distance between them, select the travel direction, and configure the speed
 limit.
+
+Select a mode, adjust the gates, and click **Save** to store the settings for
+that mode. Use **Rename Mode** to give the selected mode a descriptive name.
+Mode settings persist across restarts. The live passage counters reset when the
+service restarts and count valid measurements before vehicle validation.
 
 ## Run as a service
 

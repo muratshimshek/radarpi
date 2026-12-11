@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import logging
+import math
 import json
 import threading
 import time
 import csv
+from tempfile import TemporaryFile
+from zipfile import ZIP_STORED, ZipFile
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -31,7 +34,7 @@ except Exception:
     stop_vehicle_validation_worker = None
 
 try:
-    from flask import Flask, Response, abort, jsonify, render_template_string, request, send_from_directory
+    from flask import Flask, Response, abort, jsonify, render_template_string, request, send_file, send_from_directory
 except Exception:
     Flask = None
     Response = None
@@ -76,6 +79,7 @@ HIGH_RES_PREVIEW_EVERY_N_FRAMES = 2
 DEBUG_PREVIEW_COLOR = False
 
 ACTIVE_PROFILE = "SAG"
+SITE_MODES = ("MOD1", "MOD2", "MOD3")
 
 # Fiziksel kapi mesafesi metre cinsinden.
 GATE_DISTANCE_M = 3.0
@@ -249,11 +253,13 @@ class ControlState:
     profiles: dict[str, dict[str, Any]] = field(default_factory=lambda: deepcopy(DEFAULT_PROFILES))
     gate_distance_m: float = GATE_DISTANCE_M
     speed_limit_kmh: float = SPEED_LIMIT_KMH
+    site_mode: str = "MOD1"
+    saved_modes: dict[str, Any] = field(default_factory=dict)
     menu_open: bool = False
     edit_mode: str = "none"
     test_mode: bool = TEST_MODE_DEFAULT
     version: int = 0
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
 
 @dataclass
@@ -890,9 +896,9 @@ def annotate_violation_frame(frame: np.ndarray, speed_kmh: float) -> np.ndarray:
     output = frame.copy()
     ts_text = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
     lines = [
-        ("Ihlal", (0, 0, 255), 1.0, 3),
-        (f"Tarih/Saat: {ts_text}", (255, 255, 255), 0.72, 2),
-        (f"Hiz: {speed_kmh:.2f} km/s", (255, 255, 255), 0.72, 2),
+        ("Violation", (0, 0, 255), 1.0, 3),
+        (f"Date/Time: {ts_text}", (255, 255, 255), 0.72, 2),
+        (f"Speed: {speed_kmh:.2f} km/h", (255, 255, 255), 0.72, 2),
     ]
 
     x = 18
@@ -917,15 +923,41 @@ def default_control_state() -> ControlState:
     return ControlState()
 
 
+def calibration_snapshot(state: ControlState) -> dict[str, Any]:
+    return {
+        "geometry": deepcopy(state.profiles[state.active_profile]),
+        "distance": state.gate_distance_m,
+        "limit": state.speed_limit_kmh,
+    }
+
+
+def apply_site_mode(state: ControlState, mode: str) -> None:
+    saved = state.saved_modes[mode]
+    state.site_mode = mode
+    state.profiles[state.active_profile] = deepcopy(saved["geometry"])
+    state.gate_distance_m = saved["distance"]
+    state.speed_limit_kmh = saved["limit"]
+    state.edit_mode = "none"
+    state.version += 1
+
+
+def initialize_site_modes(state: ControlState) -> None:
+    if not state.saved_modes:
+        state.saved_modes = {mode: calibration_snapshot(state) for mode in SITE_MODES}
+
+
 def load_control_state(logger: logging.Logger) -> ControlState:
     """Kalibrasyon ve profil ayarlarini diskten yukler."""
     state = default_control_state()
     if not CONFIG_FILE.exists():
+        initialize_site_modes(state)
         return state
 
     try:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        state.active_profile = str(raw.get("active_profile", state.active_profile)).upper()
+        legacy_profile = str(raw.get("active_profile", state.active_profile)).upper()
+        if legacy_profile in state.profiles:
+            state.active_profile = legacy_profile
         state.gate_distance_m = float(raw.get("gate_distance_m", state.gate_distance_m))
         state.speed_limit_kmh = float(raw.get("speed_limit_kmh", state.speed_limit_kmh))
         state.test_mode = bool(raw.get("test_mode", state.test_mode))
@@ -940,27 +972,42 @@ def load_control_state(logger: logging.Logger) -> ControlState:
                     dst[key] = (int(src[key][0]), int(src[key][1]))
             if "global_ref_polygon" in src and len(src["global_ref_polygon"]) >= 3:
                 dst["global_ref_polygon"] = [(int(p[0]), int(p[1])) for p in src["global_ref_polygon"]]
+        initialize_site_modes(state)
+        for mode in SITE_MODES:
+            saved = raw.get("saved_modes", {}).get(mode)
+            if saved:
+                geometry = saved["geometry"]
+                for key in ("start_line_p1", "start_line_p2", "finish_line_p1", "finish_line_p2"):
+                    geometry[key] = tuple(geometry[key])
+                state.saved_modes[mode] = saved
+        mode = raw.get("site_mode", "MOD1")
+        apply_site_mode(state, mode if mode in SITE_MODES else "MOD1")
         logger.info("Radar gate config yuklendi: %s", CONFIG_FILE)
     except Exception as exc:
         logger.warning("Radar gate config okunamadi, varsayilan kullaniliyor: %s", exc)
+        state = default_control_state()
+        initialize_site_modes(state)
     return state
 
 
-def save_control_state(control_state: ControlState, logger: logging.Logger) -> None:
+def save_control_state(control_state: ControlState, logger: logging.Logger) -> bool:
     """Kalibrasyon ve profil ayarlarini diskte saklar."""
     try:
         with control_state.lock:
             payload = {
                 "active_profile": control_state.active_profile,
-                "gate_distance_m": control_state.gate_distance_m,
-                "speed_limit_kmh": control_state.speed_limit_kmh,
                 "test_mode": control_state.test_mode,
-                "profiles": control_state.profiles,
+                "site_mode": control_state.site_mode,
+                "saved_modes": control_state.saved_modes,
             }
-        CONFIG_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary = CONFIG_FILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(CONFIG_FILE)
         logger.info("Radar gate config kaydedildi: %s", CONFIG_FILE)
+        return True
     except Exception as exc:
         logger.warning("Radar gate config kaydedilemedi: %s", exc)
+        return False
 
 
 # ============================================================
@@ -1015,7 +1062,7 @@ def draw_debug_overlay(
         if control_state.menu_open:
             cv2.putText(
                 frame,
-                f"Profil: {control_state.active_profile} | Mod: {control_state.edit_mode}",
+                f"Mode {control_state.site_mode[-1]}",
                 (12, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
@@ -1045,11 +1092,11 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 
     html = """
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Radar Gate Debug</title>
+  <title>RadarPi Live View</title>
   <style>
     body { background:#111; color:#eee; font-family:Arial,sans-serif; margin:0; padding:12px; overflow-x:hidden; }
     .wrap { max-width:1600px; margin:0 auto; }
@@ -1066,7 +1113,7 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
     .viewer { position:relative; width:min(100%, calc((100vh - 185px) * 1.3333)); max-height:calc(100vh - 185px); aspect-ratio:4/3; margin:0 auto; border-radius:10px; overflow:hidden; background:#000; }
     img { width:100%; border-radius:10px; background:#000; display:block; user-select:none; -webkit-user-drag:none; touch-action:none; pointer-events:none; }
     canvas { position:absolute; inset:0; width:100%; height:100%; touch-action:none; cursor:crosshair; z-index:2; }
-    .hud { position:absolute; left:12px; right:12px; bottom:12px; z-index:3; display:flex; justify-content:center; pointer-events:none; }
+    .hud { margin-top:10px; display:flex; justify-content:center; }
     .hud-box { background:rgba(0,0,0,0.58); color:#fff; border-radius:12px; padding:8px 12px; font-size:14px; line-height:1.45; display:flex; gap:16px; flex-wrap:wrap; justify-content:center; text-shadow:0 1px 2px rgba(0,0,0,0.45); }
     .hud-box span { white-space:nowrap; }
     .aux-links { display:flex; justify-content:center; gap:18px; margin-top:10px; font-size:15px; }
@@ -1091,24 +1138,27 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 <body>
   <div class="wrap">
     <div class="toolbar">
-      <button id="btnSOL" class="btn">SOL</button>
-      <button id="btnSAG" class="btn">SAG</button>
+      <button data-site-mode="MOD1" class="btn">Mode 1</button>
+      <button data-site-mode="MOD2" class="btn">Mode 2</button>
+      <button data-site-mode="MOD3" class="btn">Mode 3</button>
       <button id="btnMENU" class="btn">MENU</button>
       <button id="btnViolations" class="btn secondary">Violations</button>
       <button id="btnFullscreen" class="btn secondary">Fullscreen</button>
     </div>
     <div id="menuPanel" class="menu">
       <div class="menu-group">
-        <button class="btn" data-mode="edit_start">Edit Start Gate</button>
+        <button class="btn" data-mode="edit_start">Edit Yellow Line</button>
       </div>
       <div class="menu-group">
-        <button class="btn" data-mode="edit_finish">Edit Finish Gate</button>
+        <button class="btn" data-mode="edit_finish">Edit Red Line</button>
       </div>
       <div class="menu-group">
-        <button id="btnDistance" class="btn">Mesafe Gir</button>
+        <button id="btnDistance" class="btn">Set Distance</button>
       </div>
       <div class="menu-group">
         <button id="btnSpeedLimit" class="btn">Set Speed Limit</button>
+        <button id="btnSaveMode" class="btn">Save</button>
+        <button id="btnRenameMode" class="btn">Rename Mode</button>
       </div>
       <div class="menu-group">
         <button id="btnTestMode" class="btn">Test Mode</button>
@@ -1119,20 +1169,23 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
     </div>
     <div class="panel">
       <div class="viewer">
-        <img id="stream" src="/video_feed" alt="debug stream" draggable="false">
+        <img id="stream" src="/video_feed" alt="Live camera view" draggable="false">
         <canvas id="overlay"></canvas>
-        <div class="hud">
-          <div id="hudBox" class="hud-box">Yukleniyor...</div>
-        </div>
+      </div>
+      <div class="aux-links">
+        <span id="passageStats" title="Passages measured since service startup">Loading passage statistics…</span>
       </div>
       <div class="aux-links">
         <a id="lastViolationLink" href="#" target="_blank" rel="noopener noreferrer" style="display:none;">Latest Violation</a>
         <a href="/violations" target="_blank" rel="noopener noreferrer">All Violations</a>
       </div>
-      <pre id="status" style="display:none;">Yukleniyor...</pre><!--
-          <a id="lastViolationLink" href="#" target="_blank" rel="noopener noreferrer" style="color:#8ab4ff; text-decoration:none;">Son İhlal</a>
+      <div class="hud">
+        <div id="hudBox" class="hud-box">Loading...</div>
+      </div>
+      <pre id="status" style="display:none;">Loading...</pre><!--
+          <a id="lastViolationLink" href="#" target="_blank" rel="noopener noreferrer" style="color:#8ab4ff; text-decoration:none;">Latest Violation</a>
           <div style="margin-top:8px;">
-            <a href="/violations" target="_blank" rel="noopener noreferrer" style="color:#8ab4ff; text-decoration:none;">Tum İhlaller</a>
+            <a href="/violations" target="_blank" rel="noopener noreferrer" style="color:#8ab4ff; text-decoration:none;">All Violations</a>
           </div>
         </div>-->
       </div>
@@ -1163,39 +1216,46 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
         const res = await fetch('/status');
         const data = await res.json();
         latestStatus = data;
+        document.getElementById('passageStats').textContent =
+          'Measured passages: ' + (data.measured_passages ?? 0) +
+          '  ·  Over-limit passages: ' + (data.over_limit_passages ?? 0) +
+          '  ·  Over-limit rate: %' + (data.over_limit_percent ?? 0);
         uiHandles = JSON.parse(JSON.stringify(data.handles || {}));
         document.getElementById('status').textContent =
-          'state: ' + data.state + '\\n' +
-          'message: ' + data.message + '\\n' +
-          'fps: ' + data.fps + '\\n' +
-          'process_ms: ' + data.process_ms + '\\n' +
-          'start_ratio: ' + data.start_ratio + '\\n' +
-          'finish_ratio: ' + data.finish_ratio + '\\n' +
-          'global_ratio: ' + data.global_ratio + '\\n' +
-          'start_peak_ratio: ' + data.start_peak_ratio + '\\n' +
-          'finish_peak_ratio: ' + data.finish_peak_ratio + '\\n' +
-          'global_peak_ratio: ' + data.global_peak_ratio + '\\n' +
-          'start_peak_mean: ' + data.start_peak_mean + '\\n' +
-          'finish_peak_mean: ' + data.finish_peak_mean + '\\n' +
-          'delta: ' + data.delta + '\\n' +
-          'speed_kmh: ' + data.speed_kmh + '\\n' +
-          'profile: ' + data.active_profile + '\\n' +
-          'edit_mode: ' + data.edit_mode + '\\n' +
-          'test_mode: ' + data.test_mode + '\\n' +
-          'center_distance_px: ' + data.center_distance_px + '\\n' +
-          'gate_distance_m: ' + data.gate_distance_m + '\\n' +
-          'speed_limit_kmh: ' + data.speed_limit_kmh + '\\n' +
-          'last_violation: ' + data.last_violation;
+          'Status: ' + data.state + '\\n' +
+          'Message: ' + data.message + '\\n' +
+          'FPS: ' + data.fps + '\\n' +
+          'Processing (ms): ' + data.process_ms + '\\n' +
+          'Start ratio: ' + data.start_ratio + '\\n' +
+          'Finish ratio: ' + data.finish_ratio + '\\n' +
+          'Overall ratio: ' + data.global_ratio + '\\n' +
+          'Peak start ratio: ' + data.start_peak_ratio + '\\n' +
+          'Peak finish ratio: ' + data.finish_peak_ratio + '\\n' +
+          'Peak overall ratio: ' + data.global_peak_ratio + '\\n' +
+          'Peak start mean: ' + data.start_peak_mean + '\\n' +
+          'Peak finish mean: ' + data.finish_peak_mean + '\\n' +
+          'Travel time (s): ' + data.delta + '\\n' +
+          'Speed (km/h): ' + data.speed_kmh + '\\n' +
+          'Active mode: ' + data.active_profile + '\\n' +
+          'Editing: ' + data.edit_mode + '\\n' +
+          'Test modu: ' + data.test_mode + '\\n' +
+          'Center distance (pixels): ' + data.center_distance_px + '\\n' +
+          'Gate distance (m): ' + data.gate_distance_m + '\\n' +
+          'Speed limit (km/h): ' + data.speed_limit_kmh + '\\n' +
+          'Latest violation: ' + data.last_violation;
         document.getElementById('hudBox').innerHTML =
           '<span>FPS: ' + data.fps + '</span>' +
-          '<span>process_ms: ' + data.process_ms + '</span>' +
-          '<span>start_ratio: ' + data.start_ratio + '</span>' +
-          '<span>finish_ratio: ' + data.finish_ratio + '</span>' +
-          '<span>delta: ' + data.delta + '</span>' +
-          '<span>speed: ' + data.speed_kmh + ' km/h</span>';
+          '<span>Processing (ms): ' + data.process_ms + '</span>' +
+          '<span>Start ratio: ' + data.start_ratio + '</span>' +
+          '<span>Finish ratio: ' + data.finish_ratio + '</span>' +
+          '<span>Travel time (s): ' + data.delta + '</span>' +
+          '<span>Speed: ' + data.speed_kmh + ' km/h</span>';
         document.getElementById('menuPanel').classList.toggle('open', !!data.menu_open);
-        document.getElementById('btnSOL').classList.toggle('active', data.active_profile === 'SOL');
-        document.getElementById('btnSAG').classList.toggle('active', data.active_profile === 'SAG');
+        document.querySelectorAll('[data-site-mode]').forEach(button => {
+          const mode = button.dataset.siteMode;
+          button.textContent = data.mode_names?.[mode] || 'Mode ' + mode.slice(-1);
+          button.classList.toggle('active', data.active_profile === button.dataset.siteMode);
+        });
         document.getElementById('btnMENU').classList.toggle('active', !!data.menu_open);
         const btnTestMode = document.getElementById('btnTestMode');
         btnTestMode.classList.toggle('active', !!data.test_mode);
@@ -1205,8 +1265,6 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
         if (data.last_violation_url) {
           link.style.display = 'inline';
           link.href = data.last_violation_url;
-          link.textContent = 'Latest Violation: ' + (data.last_violation || 'Open');
-          link.textContent = 'Son İhlal: ' + (data.last_violation || 'Ac');
           link.textContent = 'Latest Violation: ' + (data.last_violation || 'Open');
         } else {
           link.style.display = 'none';
@@ -1251,8 +1309,59 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
       return bestDist <= 40 ? best : null;
     }
 
-    document.getElementById('btnSOL').onclick = () => postAction('SOL');
-    document.getElementById('btnSAG').onclick = () => postAction('SAG');
+    document.querySelectorAll('[data-site-mode]').forEach(button => {
+      button.onclick = () => postAction(button.dataset.siteMode);
+    });
+    document.getElementById('btnRenameMode').onclick = async () => {
+      const mode = latestStatus?.active_profile;
+      if (!['MOD1', 'MOD2', 'MOD3'].includes(mode)) return;
+      const label = latestStatus.mode_names?.[mode] || 'Mode ' + mode.slice(-1);
+      const input = window.prompt('New name for the active mode (up to 32 characters):', label);
+      if (input === null) return;
+      const name = input.trim();
+      if (!name || name.length > 32) {
+        alert('The mode name must be between 1 and 32 characters.');
+        return;
+      }
+      try {
+        const response = await fetch('/api/rename_mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({mode, name})
+        });
+        if (response.status === 409) {
+          alert('The active mode changed. Check the selected mode and try again.');
+        } else if (!response.ok) {
+          throw new Error();
+        }
+        await refreshStatus();
+      } catch {
+        alert('Could not save the mode name.');
+      }
+    };
+    document.getElementById('btnSaveMode').onclick = async () => {
+      const mode = latestStatus?.active_profile;
+      if (!['MOD1', 'MOD2', 'MOD3'].includes(mode)) return;
+      const label = latestStatus.mode_names?.[mode] || 'Mode ' + mode.slice(-1);
+      if (!window.confirm(`Save changes to ${label}?`)) return;
+      try {
+        const response = await fetch('/api/save_mode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({mode})
+        });
+        if (response.status === 409) {
+          alert('The active mode changed. Check the selected mode and try again.');
+          await refreshStatus();
+          return;
+        }
+        if (!response.ok) throw new Error();
+        alert(label + ' saved.');
+        await refreshStatus();
+      } catch {
+        alert('Could not save the mode.');
+      }
+    };
     document.getElementById('btnMENU').onclick = () => postAction('MENU');
     document.getElementById('btnViolations').onclick = () => window.open('/violations', '_blank', 'noopener,noreferrer');
     document.getElementById('btnFullscreen').onclick = async () => {
@@ -1265,7 +1374,7 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
     document.getElementById('btnClose').onclick = () => postAction('KAPAT');
     document.getElementById('btnDistance').onclick = async () => {
       const current = latestStatus ? latestStatus.gate_distance_m : 3.0;
-      const value = window.prompt('START-FINISH merkezler arasi mesafe (metre)', String(current));
+      const value = window.prompt('Distance between the yellow and red lines (meters)', String(current));
       if (!value) return;
       const parsed = Number(String(value).replace(',', '.'));
       if (!Number.isFinite(parsed) || parsed <= 0) return;
@@ -1410,9 +1519,8 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
     def action(name: str) -> Any:
         action_name = str(name).upper()
         with control_state.lock:
-            if action_name in ("SOL", "SAG"):
-                control_state.active_profile = action_name
-                control_state.version += 1
+            if action_name in SITE_MODES:
+                apply_site_mode(control_state, action_name)
             elif action_name == "MENU":
                 control_state.menu_open = not control_state.menu_open
             elif action_name == "KAPAT":
@@ -1427,19 +1535,65 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
                 control_state.active_profile = ACTIVE_PROFILE
                 control_state.edit_mode = "none"
                 control_state.version += 1
-        save_control_state(control_state, logger)
+            if action_name in SITE_MODES and not save_control_state(control_state, logger):
+                return jsonify({"ok": False}), 500
         return jsonify({"ok": True})
+
+    @app.post("/api/save_mode")
+    def save_mode() -> Any:
+        data = request.get_json(silent=True) or {}
+        mode = data.get("mode")
+        if mode not in SITE_MODES:
+            return jsonify({"ok": False}), 400
+        with control_state.lock:
+            if mode != control_state.site_mode:
+                return jsonify({"ok": False}), 409
+            previous = control_state.saved_modes[mode]
+            previous_mode = control_state.site_mode
+            control_state.saved_modes[mode] = calibration_snapshot(control_state)
+            if "name" in previous:
+                control_state.saved_modes[mode]["name"] = previous["name"]
+            control_state.site_mode = mode
+            saved = save_control_state(control_state, logger)
+            if saved:
+                apply_site_mode(control_state, mode)
+            else:
+                control_state.saved_modes[mode] = previous
+                control_state.site_mode = previous_mode
+        return jsonify({"ok": saved}), 200 if saved else 500
+
+    @app.post("/api/rename_mode")
+    def rename_mode() -> Any:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False}), 400
+        mode = data.get("mode")
+        name = data.get("name")
+        if mode not in SITE_MODES or not isinstance(name, str):
+            return jsonify({"ok": False}), 400
+        name = name.strip()
+        if not 1 <= len(name) <= 32 or not name.isprintable():
+            return jsonify({"ok": False}), 400
+        with control_state.lock:
+            if mode != control_state.site_mode:
+                return jsonify({"ok": False}), 409
+            previous = control_state.saved_modes[mode]
+            control_state.saved_modes[mode] = {**previous, "name": name}
+            saved = save_control_state(control_state, logger)
+            if not saved:
+                control_state.saved_modes[mode] = previous
+        return jsonify({"ok": saved}), 200 if saved else 500
 
     @app.post("/api/set_distance")
     def set_distance() -> Any:
         data = request.get_json(silent=True) or {}
         try:
             value = float(data.get("gate_distance_m"))
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError("Mesafe sifirdan buyuk olmali")
             with control_state.lock:
                 control_state.gate_distance_m = value
-            save_control_state(control_state, logger)
+                control_state.version += 1
             return jsonify({"ok": True})
         except Exception:
             return jsonify({"ok": False}), 400
@@ -1460,11 +1614,11 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
         data = request.get_json(silent=True) or {}
         try:
             value = float(data.get("speed_limit_kmh"))
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError("Limit sifirdan buyuk olmali")
             with control_state.lock:
                 control_state.speed_limit_kmh = value
-            save_control_state(control_state, logger)
+                control_state.version += 1
             return jsonify({"ok": True})
         except Exception:
             return jsonify({"ok": False}), 400
@@ -1496,7 +1650,6 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
             profile = control_state.profiles[control_state.active_profile]
             profile[handle_map[handle]] = (x, y)
             control_state.version += 1
-        save_control_state(control_state, logger)
         return jsonify({"ok": True})
 
     @app.get("/video_feed")
@@ -1522,7 +1675,7 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
             )
         html_page = f"""
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1537,12 +1690,13 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 <body>
   <div class="wrap">
     <h2>Violations</h2>
-    <p><a href="/">Geri Don</a></p>
+    <p><a href="/">Back</a></p>
+    <p><a href="/violations/download.zip">Download All Violation Photos (ZIP)</a></p>
     <ul>{''.join(items) if items else '<li>No violations recorded.</li>'}</ul>
     <div style="margin-top:18px;">
-      <p><a href="/violations/csv/event_log.csv" target="_blank" rel="noopener noreferrer">CSV Event Logunu Ac</a></p>
-      <form method="post" action="/violations/csv/clear" onsubmit="return confirm('CSV event log icerigi temizlensin mi?');" style="margin-top:10px;">
-        <button type="submit">CSV Logunu Temizle</button>
+      <p><a href="/violations/csv/event_log.csv" target="_blank" rel="noopener noreferrer">Open CSV Event Log</a></p>
+      <form method="post" action="/violations/csv/clear" onsubmit="return confirm('Clear the CSV event log?');" style="margin-top:10px;">
+        <button type="submit">Clear CSV Log</button>
       </form>
     </div>
   </div>
@@ -1550,6 +1704,33 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 </html>
 """
         return html_page
+
+    @app.get("/violations/download.zip")
+    def download_violations() -> Any:
+        archive = TemporaryFile()
+        try:
+            with ZipFile(archive, "w", compression=ZIP_STORED) as bundle:
+                for path in VIOLATION_DIR.glob("*.jpg"):
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        bundle.write(path, arcname=path.name)
+                    except FileNotFoundError:
+                        continue
+            archive.seek(0)
+            return send_file(archive, mimetype="application/zip", as_attachment=True,
+                             download_name="violation-photos.zip")
+        except Exception:
+            archive.close()
+            logger.exception("Could not create the violation archive")
+            return "Could not create the violation archive.", 500
+
+    @app.get("/violations/download/<filename>")
+    def download_violation(filename: str) -> Any:
+        path = VIOLATION_DIR / filename
+        if path.suffix.lower() != ".jpg" or path.is_symlink() or not path.is_file():
+            return "Violation photo not found.", 404
+        return send_from_directory(VIOLATION_DIR, filename, as_attachment=True)
 
     @app.get("/violations/csv/<path:filename>")
     def violations_csv(filename: str) -> Any:
@@ -1603,7 +1784,7 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 
         html_page = f"""
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1625,7 +1806,8 @@ def create_web_app(web_state: WebState, control_state: ControlState, logger: log
 <body>
   <div class="topbar">
     <a class="btn secondary" href="/violations">All Violations</a>
-    <a class="btn secondary" href="/violations/raw/{escape(filename)}" target="_blank" rel="noopener noreferrer">Raw File</a>
+    <a class="btn secondary" href="/violations/raw/{escape(filename)}" target="_blank" rel="noopener noreferrer">Original Photo</a>
+    <a class="btn secondary" href="/violations/download/{escape(filename)}">Download Photo</a>
     <form method="post" action="/violations/delete/{escape(filename)}" onsubmit="return confirm('Delete this violation?');" style="margin:0;">
       <button class="btn secondary" type="submit">Delete</button>
     </form>
@@ -1774,6 +1956,8 @@ def main() -> None:
     runtime = GateState(warmup_until=time.monotonic() + WARMUP_SECONDS)
     last_frame_sequence = 0
     applied_version = -1
+    measured_passages = 0
+    over_limit_passages = 0
 
     start_bg: Optional[np.ndarray] = None
     finish_bg: Optional[np.ndarray] = None
@@ -1796,11 +1980,16 @@ def main() -> None:
                 current_distance_m = control_state.gate_distance_m
                 current_speed_limit_kmh = control_state.speed_limit_kmh
                 current_test_mode = control_state.test_mode
-                current_active_profile = control_state.active_profile
+                current_active_profile = control_state.site_mode
+                mode_names = {
+                    mode: control_state.saved_modes[mode].get("name", f"Mode {mode[-1]}")
+                    for mode in SITE_MODES
+                }
                 current_menu_open = control_state.menu_open
                 current_edit_mode = control_state.edit_mode
+                if current_version != applied_version:
+                    geometry = get_profile_geometry(control_state)
             if current_version != applied_version:
-                geometry = get_profile_geometry(control_state)
                 start_p1 = geometry["start_p1"]
                 start_p2 = geometry["start_p2"]
                 finish_p1 = geometry["finish_p1"]
@@ -2072,6 +2261,10 @@ def main() -> None:
                             logger.error("Arac dogrulama isi kuyruga atilamadi; fotograf korundu: %s", exc)
 
             if runtime.event_log_pending:
+                if runtime.pending_event_valid and runtime.speed_kmh is not None and not current_test_mode:
+                    measured_passages += 1
+                    if runtime.speed_kmh > current_speed_limit_kmh:
+                        over_limit_passages += 1
                 violation_saved = bool(runtime.violation_saved_this_cycle)
                 image_filename = runtime.last_violation_text if violation_saved and runtime.last_violation_text not in ("", "--") else ""
                 should_log = current_test_mode or violation_saved
@@ -2160,6 +2353,10 @@ def main() -> None:
                     "last_violation": last_violation_name,
                     "last_violation_url": f"/violations/{last_violation_name}" if last_violation_name not in ("", "--") else "",
                     "active_profile": current_active_profile,
+                    "mode_names": mode_names,
+                    "measured_passages": measured_passages,
+                    "over_limit_passages": over_limit_passages,
+                    "over_limit_percent": round(100 * over_limit_passages / measured_passages, 1) if measured_passages else 0,
                     "test_mode": current_test_mode,
                     "menu_open": current_menu_open,
                     "edit_mode": current_edit_mode,
