@@ -1,6 +1,6 @@
 # RadarPi
 
-![RadarPi overview](docs/assets/radarpi-overview.png)
+![RadarPi overview](docs/assets/radarpi-speed-measurement.png)
 
 RadarPi is an offline speed measurement and violation filtering system for
 Raspberry Pi 5. It measures travel time between two configurable virtual gates
